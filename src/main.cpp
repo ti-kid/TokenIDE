@@ -50,6 +50,29 @@ static CalcType parse_calc_type(const std::string& s) {
     return CalcType::TI83Plus;
 }
 
+/// Map our CalcType to binpac8x.py's -2/-3/-5/-6/-x flag
+static std::string calc_to_binpac_flag(CalcType calc) {
+    switch (calc) {
+    case CalcType::TI82: return "-2";
+    case CalcType::TI83: return "-3";
+    case CalcType::TI85: return "-5";
+    case CalcType::TI86: return "-6";
+    default:             return "-x"; // TI-83+/84+ (default)
+    }
+}
+
+/// Find binpac8x.py relative to the executable or in PATH
+static std::string find_binpac8x(const char* argv0) {
+    // Try next to the executable
+    fs::path exe_dir = fs::path(argv0).parent_path();
+    if (exe_dir.empty()) exe_dir = ".";
+    fs::path candidate = exe_dir / "binpac8x.py";
+    if (fs::exists(candidate)) return candidate.string();
+    // Try current directory
+    if (fs::exists("binpac8x.py")) return "binpac8x.py";
+    return "binpac8x.py"; // fallback, hope it's in PATH
+}
+
 static std::string read_text_file(const std::string& path) {
     std::ifstream f(path);
     if (!f) {
@@ -116,34 +139,52 @@ static int cmd_tokenize(int argc, char** argv) {
         std::cerr << "Preprocessor error (line " << err.line << "): " << err.message << std::endl;
     }
 
-    // Tokenize
-    Prog8x prog(calc);
-    prog.set_name(var_name);
-    prog.set_locked(locked);
-    prog.set_archived(archived);
-    prog.set_comment("Created by TokenIDE C++");
-
-    if (!prog.tokenize_from(tokens, source)) {
-        std::cerr << "Tokenization failed" << std::endl;
+    // Tokenize source to bytes
+    auto result = tokens.tokenize(source);
+    if (!result.success) {
+        std::cerr << "Tokenization failed: " << result.error << std::endl;
         return 1;
     }
 
-    // Write output
-    if (output_file.substr(output_file.size() - 4) == ".bin") {
-        // Raw binary
+    auto& bin_data = result.bytes;
+
+    // If output is .bin, just write raw bytes
+    if (output_file.size() >= 4 &&
+        output_file.substr(output_file.size() - 4) == ".bin") {
         std::ofstream f(output_file, std::ios::binary);
-        f.write(reinterpret_cast<const char*>(prog.program_data().data()),
-                prog.program_data().size());
-    } else {
-        // Full calculator file
-        if (!prog.write_file(output_file)) {
-            std::cerr << "Failed to write output" << std::endl;
-            return 1;
-        }
+        f.write(reinterpret_cast<const char*>(bin_data.data()), bin_data.size());
+        std::cout << "Tokenized " << source_file << " -> " << output_file
+                  << " (" << bin_data.size() << " bytes, raw bin)" << std::endl;
+        return 0;
+    }
+
+    // Otherwise, write a temp .bin and use binpac8x.py to produce the .8xp/.82p/etc.
+    std::string tmp_bin = output_file + ".tmp.bin";
+    {
+        std::ofstream f(tmp_bin, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(bin_data.data()), bin_data.size());
+    }
+
+    std::string binpac = find_binpac8x(argv[0]);
+    std::string flag = calc_to_binpac_flag(calc);
+    std::string cmd = "python3 " + binpac
+        + " " + flag
+        + " -O " + var_name
+        + " " + tmp_bin
+        + " " + output_file;
+
+    std::cout << "Running: " << cmd << std::endl;
+    int rc = std::system(cmd.c_str());
+    // Clean up temp file
+    fs::remove(tmp_bin);
+
+    if (rc != 0) {
+        std::cerr << "binpac8x.py failed (exit code " << rc << ")" << std::endl;
+        return 1;
     }
 
     std::cout << "Tokenized " << source_file << " -> " << output_file
-              << " (" << prog.data_size() << " bytes)" << std::endl;
+              << " (" << bin_data.size() << " token bytes)" << std::endl;
     return 0;
 }
 
